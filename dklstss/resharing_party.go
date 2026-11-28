@@ -2,7 +2,9 @@ package dklstss
 
 import (
 	"context"
+	"crypto/elliptic"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -299,7 +301,20 @@ func (rp *ResharingParty) oldRound1() error {
 	// a single canonical view per OLD party (closes the equivocation
 	// hole H-3 also called out in the audit). The broker contract is
 	// the same as for keygen_party — see that file for the rationale.
-	bcast := &reshareR1Bcast{VSSCommitments: encVs}
+	// Proof of knowledge of the constant term λ_i·x_i behind Vs[0]. Without
+	// it a dealer that moves last can pick Vs[0] as a function of the other
+	// dealers' commitments without knowing its discrete log; see
+	// constantTermPoKSession.
+	pok, err := schnorr.NewZKProof(constantTermPoKSession(reshareV0PoKTag, rp.ssid, Pi.KeyInt(), encVs), scaled, Vs[0], rp.params.Rand())
+	if err != nil {
+		return fmt.Errorf("constant-term PoK: %w", err)
+	}
+	bcast := &reshareR1Bcast{
+		VSSCommitments: encVs,
+		V0PoKAlphaX:    pok.Alpha.X().Bytes(),
+		V0PoKAlphaY:    pok.Alpha.Y().Bytes(),
+		V0PoKT:         pok.T.Bytes(),
+	}
 	bm := tss.JsonWrap(reshareTypeR1Bcast, bcast, Pi, nil)
 	if err := rp.params.Broker().Receive(bm); err != nil {
 		return fmt.Errorf("broker r1-bcast: %w", err)
@@ -450,6 +465,10 @@ func (rp *ResharingParty) afterRound1(oldIds []*tss.PartyID) {
 		vsj, err := unflattenPointXY(ec, bc.VSSCommitments)
 		if err != nil {
 			sendOnce(&rp.errOnce, rp.Err, fmt.Errorf("party %s Vs decode: %w", pid, err))
+			return
+		}
+		if !verifyConstantTermPoK(ec, reshareV0PoKTag, rp.ssid, pid.KeyInt(), vsj, bc.VSSCommitments, bc.V0PoKAlphaX, bc.V0PoKAlphaY, bc.V0PoKT) {
+			sendOnce(&rp.errOnce, rp.Err, fmt.Errorf("party %s proof of knowledge of its constant term failed", pid))
 			return
 		}
 		shareInt := new(big.Int).SetBytes(uc.Share)
@@ -708,8 +727,75 @@ func (rp *ResharingParty) finalize(_ []*tss.PartyID, msgs []*keygenR2, newXi *bi
 // (same bytes for every recipient). Sent via To==nil to close the
 // equivocation hole: a malicious OLD party cannot ship different
 // commitments to different NEW members under the broker contract.
+//
+// V0PoK* is the dealer's Schnorr proof of knowledge of its constant term
+// λ_i·x_i (Vs[0] = λ_i·x_i·G): α's affine coordinates and the response t,
+// as minimal big-endian integers.
 type reshareR1Bcast struct {
 	VSSCommitments [][]byte `json:"vss_commitments"`
+	V0PoKAlphaX    []byte   `json:"v0_pok_alpha_x"`
+	V0PoKAlphaY    []byte   `json:"v0_pok_alpha_y"`
+	V0PoKT         []byte   `json:"v0_pok_t"`
+}
+
+// reshareV0PoKTag domain-separates the resharing constant-term proof.
+const reshareV0PoKTag = "DKLS23-reshare-v0-pok-v1"
+
+// constantTermPoKSession is the Schnorr session of a dealer's proof of
+// knowledge of its polynomial's constant term a_0 (Vs[0] = a_0·G):
+//
+//	tag || 0x00 || ssid || BE32(len(dealerKey)) || dealerKey ||
+//	(BE32(len(c)) || c) for each flattened commitment coordinate c
+//
+// Binding the dealer's key, the session id and the whole commitment vector
+// means a proof cannot be moved to another dealer, session or commitment
+// set.
+//
+// Without the proof, dealers that move last can choose Vs[0] as a function
+// of the honest dealers' commitments (e.g. a·G − Σ V_honest[0]) without
+// knowing its discrete log, and derive the remaining commitments and the
+// honest parties' shares "in the exponent" — which hands them the joint key
+// whenever they control at least as many parties as there are honest ones
+// (n ≤ 2t). A dealer can only prove knowledge of a Vs[0] it chose itself.
+func constantTermPoKSession(tag string, ssid []byte, dealerKey *big.Int, flatCommitments [][]byte) []byte {
+	var n [4]byte
+	s := make([]byte, 0, len(tag)+1+len(ssid)+64+len(flatCommitments)*36)
+	s = append(s, tag...)
+	s = append(s, 0)
+	s = append(s, ssid...)
+	dk := dealerKey.Bytes()
+	binary.BigEndian.PutUint32(n[:], uint32(len(dk)))
+	s = append(s, n[:]...)
+	s = append(s, dk...)
+	for _, c := range flatCommitments {
+		binary.BigEndian.PutUint32(n[:], uint32(len(c)))
+		s = append(s, n[:]...)
+		s = append(s, c...)
+	}
+	return s
+}
+
+// verifyConstantTermPoK checks a dealer's constant-term proof against its
+// decoded commitments and their flattened wire form. An α off the curve and
+// a non-canonical t (>= q, or longer than the field) are refused.
+func verifyConstantTermPoK(ec elliptic.Curve, tag string, ssid []byte, dealerKey *big.Int, commitments []*crypto.ECPoint, flatCommitments [][]byte, alphaX, alphaY, t []byte) bool {
+	if len(commitments) == 0 || commitments[0] == nil {
+		return false
+	}
+	fieldBytes := (ec.Params().BitSize + 7) / 8
+	if len(alphaX) > fieldBytes || len(alphaY) > fieldBytes || len(t) > fieldBytes {
+		return false
+	}
+	alpha, err := crypto.NewECPoint(ec, new(big.Int).SetBytes(alphaX), new(big.Int).SetBytes(alphaY))
+	if err != nil {
+		return false
+	}
+	tInt := new(big.Int).SetBytes(t)
+	if tInt.Cmp(ec.Params().N) >= 0 {
+		return false
+	}
+	pok := &schnorr.ZKProof{Alpha: alpha, T: tInt}
+	return pok.Verify(constantTermPoKSession(tag, ssid, dealerKey, flatCommitments), commitments[0])
 }
 
 // reshareR1Unicast is the OLD→NEW round-1 UNICAST half: the
