@@ -18,10 +18,10 @@ import (
 
 // Signing tracks a threshold EdDSA signing operation.
 type Signing struct {
-	ctx       context.Context
-	params    *tss.Parameters
-	key       *Key
-	msg       *big.Int
+	ctx    context.Context
+	params *tss.Parameters
+	key    *Key
+	msg    *big.Int
 	// fullBytesLen is the intended byte length of the message. big.Int.Bytes()
 	// strips leading zero bytes, so a 32-byte hash beginning with 0x00 would be
 	// hashed/emitted as a shorter string — breaking external Ed25519 verifiers
@@ -31,12 +31,12 @@ type Signing struct {
 	// the legacy big.Int.Bytes() behavior for backward compatibility.
 	fullBytesLen int
 	wi           *big.Int
-	ri        *big.Int
-	pointRi   *crypto.ECPoint
-	deCommit  cmts.HashDeCommitment
-	cjs       []*big.Int
-	ssid      []byte
-	ssidNonce *big.Int
+	ri           *big.Int
+	pointRi      *crypto.ECPoint
+	deCommit     cmts.HashDeCommitment
+	cjs          []*big.Int
+	ssid         []byte
+	ssidNonce    *big.Int
 
 	Done chan *SignatureData
 	Err  chan error
