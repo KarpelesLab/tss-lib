@@ -136,9 +136,11 @@ sig, err := key.NewSigning(ctx, msg, params)
 result := <-sig.Done // result.Signature is a 64-byte Ed25519 signature
 
 // Re-sharing
-rs, err := frosttss.NewResharing(ctx, resharingParams, oldKey)
+rs, err := frosttss.NewResharingV2(ctx, resharingParams, oldKey)
 newKey := <-rs.Done
 ```
+
+Resharing has two wire revisions, and every party of a session must use the same one. `NewResharingV2` seals each sub-share to its recipient and has the new members cross-check their view of the dealers' commitments; it is what [tsslib-rs](https://github.com/KarpelesLab/tsslib-rs) speaks from 0.2.17. `NewResharing` is the original wire, kept for peers that predate it. `cmd/reshare-peer` plays one party over stdin/stdout, for testing another implementation against this one.
 
 ### FROST (Ristretto255)
 

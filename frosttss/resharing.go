@@ -40,6 +40,10 @@ type Resharing struct {
 	groupPubKey  *crypto.ECPoint
 	round5NewKey *Key
 
+	// v2 wire (NewResharingV2): sealed round-3 sub-shares and a view digest
+	// in the round-4 ACK. See resharing_v2.go.
+	v2 *resharingV2State
+
 	Done chan *Key
 	Err  chan error
 
@@ -67,7 +71,15 @@ func buildResharingPoKSession(partyKey *big.Int, sessionNonce []byte) []byte {
 // NewResharing starts a FROST(Ed25519) resharing protocol. For old committee
 // members, input must be their existing key data. For pure new members, input
 // must be nil.
+//
+// This speaks the v1 wire ("frost:ed25519:reshare:roundN"): sub-shares travel
+// in the clear inside the broker's channel and the ACKs are empty. Peers must
+// all use the same version; NewResharingV2 is the hardened one.
 func NewResharing(ctx context.Context, params *tss.ReSharingParameters, input *Key) (*Resharing, error) {
+	return newResharing(ctx, params, input, false)
+}
+
+func newResharing(ctx context.Context, params *tss.ReSharingParameters, input *Key, v2 bool) (*Resharing, error) {
 	if !tss.SameCurve(params.EC(), frost.EdwardsCurve()) {
 		return nil, fmt.Errorf("frosttss: FROST(Ed25519) requires the Ed25519 curve")
 	}
@@ -77,6 +89,11 @@ func NewResharing(ctx context.Context, params *tss.ReSharingParameters, input *K
 		input:  input,
 		Done:   make(chan *Key, 1),
 		Err:    make(chan error, 1),
+	}
+	if v2 {
+		if err := rs.initV2(); err != nil {
+			return nil, err
+		}
 	}
 	if params.IsOldCommittee() {
 		if err := rs.round1Old(); err != nil {
@@ -125,6 +142,11 @@ func (rs *Resharing) round1Old() error {
 	rs.newVs = vi
 	rs.newShares = shares
 	rs.vD = vCmt.D
+	if rs.v2 != nil {
+		if err := rs.v2.newDealerKey(rs.params.Rand()); err != nil {
+			return err
+		}
+	}
 
 	// Schnorr PoK on wi, bound to vi[0] = wi*G. Plus a fresh per-reshare
 	// session nonce to defang PoK replay across reshare runs.
@@ -153,11 +175,11 @@ func (rs *Resharing) round1Old() error {
 		if Pj.KeyInt().Cmp(Pi.KeyInt()) == 0 {
 			continue
 		}
-		m := tss.JsonWrap("frost:ed25519:reshare:round1", r1, Pi, Pj)
+		m := tss.JsonWrap(rs.msgType("round1"), r1, Pi, Pj)
 		rs.params.Broker().Receive(m)
 	}
 	if rs.params.IsNewCommittee() {
-		selfMsg := tss.JsonWrap("frost:ed25519:reshare:round1", r1, Pi, Pi)
+		selfMsg := tss.JsonWrap(rs.msgType("round1"), r1, Pi, Pi)
 		rs.params.Broker().Receive(selfMsg)
 	}
 
@@ -170,11 +192,20 @@ func (rs *Resharing) round1Old() error {
 	}
 	if len(newOtherIds) == 0 {
 		go rs.round3Old()
-	} else {
-		rcv := tss.NewJsonExpect[resharingRound2msg]("frost:ed25519:reshare:round2", newOtherIds, func(_ []*tss.PartyID, _ []*resharingRound2msg) {
+	} else if rs.v2 != nil {
+		rcv := tss.NewJsonExpect[resharingRound2msgV2](rs.msgType("round2"), newOtherIds, func(ids []*tss.PartyID, msgs []*resharingRound2msgV2) {
+			if err := rs.v2.harvestNewKeys(ids, msgs); err != nil {
+				sendOnce(&rs.errOnce, rs.Err, err)
+				return
+			}
 			rs.round3Old()
 		})
-		rs.params.Broker().Connect("frost:ed25519:reshare:round2", rcv)
+		rs.params.Broker().Connect(rs.msgType("round2"), rcv)
+	} else {
+		rcv := tss.NewJsonExpect[resharingRound2msg](rs.msgType("round2"), newOtherIds, func(_ []*tss.PartyID, _ []*resharingRound2msg) {
+			rs.round3Old()
+		})
+		rs.params.Broker().Connect(rs.msgType("round2"), rcv)
 	}
 	return nil
 }
@@ -182,10 +213,10 @@ func (rs *Resharing) round1Old() error {
 func (rs *Resharing) setupNewRound1Receiver() {
 	allOldIds := make([]*tss.PartyID, len(rs.params.OldParties().IDs()))
 	copy(allOldIds, rs.params.OldParties().IDs())
-	rcv := tss.NewJsonExpect[resharingRound1msg]("frost:ed25519:reshare:round1", allOldIds, func(ids []*tss.PartyID, msgs []*resharingRound1msg) {
+	rcv := tss.NewJsonExpect[resharingRound1msg](rs.msgType("round1"), allOldIds, func(ids []*tss.PartyID, msgs []*resharingRound1msg) {
 		rs.round2New(ids, msgs)
 	})
-	rs.params.Broker().Connect("frost:ed25519:reshare:round1", rcv)
+	rs.params.Broker().Connect(rs.msgType("round1"), rcv)
 }
 
 func (rs *Resharing) round2New(oldIds []*tss.PartyID, r1msgs []*resharingRound1msg) {
@@ -287,12 +318,17 @@ func (rs *Resharing) round2New(oldIds []*tss.PartyID, r1msgs []*resharingRound1m
 	rs.groupPubKey = pub
 
 	// ACK to all old parties (excluding self if dual-membership).
-	r2 := &resharingRound2msg{}
+	var r2 any = &resharingRound2msg{}
+	if rs.v2 != nil {
+		// v2: the ACK carries the key and nonce the dealers seal our
+		// sub-share to.
+		r2 = rs.v2.round2Ack()
+	}
 	for _, Pj := range rs.params.OldParties().IDs() {
 		if Pj.KeyInt().Cmp(Pi.KeyInt()) == 0 {
 			continue
 		}
-		m := tss.JsonWrap("frost:ed25519:reshare:round2", r2, Pi, Pj)
+		m := tss.JsonWrap(rs.msgType("round2"), r2, Pi, Pj)
 		rs.params.Broker().Receive(m)
 	}
 
@@ -302,35 +338,45 @@ func (rs *Resharing) round2New(oldIds []*tss.PartyID, r1msgs []*resharingRound1m
 func (rs *Resharing) setupNewRound3Receiver(oldIds []*tss.PartyID, r1msgs []*resharingRound1msg) {
 	var counter int32
 	var r3msg1s []*resharingRound3msg1
+	var r3msg1sV2 []*resharingRound3msg1V2
 	var r3msg1Ids []*tss.PartyID
 	var r3msg2s []*resharingRound3msg2
 	var r3msg2Ids []*tss.PartyID
 
 	check := func() {
 		if atomic.AddInt32(&counter, 1) == 2 {
-			rs.round4New(oldIds, r1msgs, r3msg1Ids, r3msg1s, r3msg2Ids, r3msg2s)
+			rs.round4New(oldIds, r1msgs, r3msg1Ids, r3msg1s, r3msg1sV2, r3msg2Ids, r3msg2s)
 		}
 	}
 
 	allOldIds := make([]*tss.PartyID, len(rs.params.OldParties().IDs()))
 	copy(allOldIds, rs.params.OldParties().IDs())
 
-	rcv1 := tss.NewJsonExpect[resharingRound3msg1]("frost:ed25519:reshare:round3-1", allOldIds, func(ids []*tss.PartyID, msgs []*resharingRound3msg1) {
-		r3msg1s = msgs
-		r3msg1Ids = ids
-		check()
-	})
-	rs.params.Broker().Connect("frost:ed25519:reshare:round3-1", rcv1)
+	if rs.v2 != nil {
+		rcv1 := tss.NewJsonExpect[resharingRound3msg1V2](rs.msgType("round3-1"), allOldIds, func(ids []*tss.PartyID, msgs []*resharingRound3msg1V2) {
+			r3msg1sV2 = msgs
+			r3msg1Ids = ids
+			check()
+		})
+		rs.params.Broker().Connect(rs.msgType("round3-1"), rcv1)
+	} else {
+		rcv1 := tss.NewJsonExpect[resharingRound3msg1](rs.msgType("round3-1"), allOldIds, func(ids []*tss.PartyID, msgs []*resharingRound3msg1) {
+			r3msg1s = msgs
+			r3msg1Ids = ids
+			check()
+		})
+		rs.params.Broker().Connect(rs.msgType("round3-1"), rcv1)
+	}
 
 	allOldIds2 := make([]*tss.PartyID, len(rs.params.OldParties().IDs()))
 	copy(allOldIds2, rs.params.OldParties().IDs())
 
-	rcv2 := tss.NewJsonExpect[resharingRound3msg2]("frost:ed25519:reshare:round3-2", allOldIds2, func(ids []*tss.PartyID, msgs []*resharingRound3msg2) {
+	rcv2 := tss.NewJsonExpect[resharingRound3msg2](rs.msgType("round3-2"), allOldIds2, func(ids []*tss.PartyID, msgs []*resharingRound3msg2) {
 		r3msg2s = msgs
 		r3msg2Ids = ids
 		check()
 	})
-	rs.params.Broker().Connect("frost:ed25519:reshare:round3-2", rcv2)
+	rs.params.Broker().Connect(rs.msgType("round3-2"), rcv2)
 }
 
 func (rs *Resharing) round3Old() {
@@ -343,15 +389,23 @@ func (rs *Resharing) round3Old() {
 	newParties := rs.params.NewParties().IDs()
 	for j, Pj := range newParties {
 		share := rs.newShares[j]
-		r3m1 := &resharingRound3msg1{Share: share.Share.Bytes()}
-		m := tss.JsonWrap("frost:ed25519:reshare:round3-1", r3m1, Pi, Pj)
+		var r3m1 any = &resharingRound3msg1{Share: share.Share.Bytes()}
+		if rs.v2 != nil {
+			sealed, err := rs.v2.sealShare(rs.params.Rand(), Pj, share.Share)
+			if err != nil {
+				sendOnce(&rs.errOnce, rs.Err, err)
+				return
+			}
+			r3m1 = sealed
+		}
+		m := tss.JsonWrap(rs.msgType("round3-1"), r3m1, Pi, Pj)
 		rs.params.Broker().Receive(m)
 	}
 
 	vDBytes := common.BigIntsToBytes(rs.vD)
 	r3m2 := &resharingRound3msg2{VDecommitment: vDBytes}
 	for _, Pj := range newParties {
-		m := tss.JsonWrap("frost:ed25519:reshare:round3-2", r3m2, Pi, Pj)
+		m := tss.JsonWrap(rs.msgType("round3-2"), r3m2, Pi, Pj)
 		rs.params.Broker().Receive(m)
 	}
 
@@ -367,14 +421,18 @@ func (rs *Resharing) setupOldRound4Receiver() {
 		}
 		otherNewIds = append(otherNewIds, Pj)
 	}
+	if rs.v2 != nil {
+		rs.setupRound4ReceiverV2(otherNewIds)
+		return
+	}
 	if len(otherNewIds) == 0 {
 		go rs.round5Old()
 		return
 	}
-	rcv := tss.NewJsonExpect[resharingRound4msg]("frost:ed25519:reshare:round4", otherNewIds, func(_ []*tss.PartyID, _ []*resharingRound4msg) {
+	rcv := tss.NewJsonExpect[resharingRound4msg](rs.msgType("round4"), otherNewIds, func(_ []*tss.PartyID, _ []*resharingRound4msg) {
 		rs.round5Old()
 	})
-	rs.params.Broker().Connect("frost:ed25519:reshare:round4", rcv)
+	rs.params.Broker().Connect(rs.msgType("round4"), rcv)
 }
 
 func (rs *Resharing) round4New(
@@ -382,6 +440,7 @@ func (rs *Resharing) round4New(
 	r1msgs []*resharingRound1msg,
 	r3msg1Ids []*tss.PartyID,
 	r3msg1s []*resharingRound3msg1,
+	r3msg1sV2 []*resharingRound3msg1V2,
 	r3msg2Ids []*tss.PartyID,
 	r3msg2s []*resharingRound3msg2,
 ) {
@@ -403,9 +462,18 @@ func (rs *Resharing) round4New(
 			r1ByOldIdx[idx] = r1msgs[n]
 		}
 	}
+	// The sub-share each old dealer sent us: in the clear on the v1 wire,
+	// sealed (opened below) on v2.
 	r3m1ByOldIdx := make(map[int]*resharingRound3msg1)
+	r3m1V2ByOldIdx := make(map[int]*resharingRound3msg1V2)
 	for n, pid := range r3msg1Ids {
-		if idx, ok := oldKeyToIdx[pid.KeyInt().String()]; ok {
+		idx, ok := oldKeyToIdx[pid.KeyInt().String()]
+		if !ok {
+			continue
+		}
+		if rs.v2 != nil {
+			r3m1V2ByOldIdx[idx] = r3msg1sV2[n]
+		} else {
 			r3m1ByOldIdx[idx] = r3msg1s[n]
 		}
 	}
@@ -426,10 +494,29 @@ func (rs *Resharing) round4New(
 			sendOnce(&rs.errOnce, rs.Err, fmt.Errorf("missing round1 message from old party %d", j))
 			return
 		}
-		r3msg1, ok := r3m1ByOldIdx[j]
-		if !ok {
-			sendOnce(&rs.errOnce, rs.Err, fmt.Errorf("missing round3-1 message from old party %d", j))
-			return
+		var shareInt *big.Int
+		if rs.v2 != nil {
+			sealed, ok := r3m1V2ByOldIdx[j]
+			if !ok || sealed == nil {
+				sendOnce(&rs.errOnce, rs.Err, fmt.Errorf("missing round3-1 message from old party %d", j))
+				return
+			}
+			opened, err := rs.v2.openShare(sealed)
+			if err != nil {
+				pid := allOldIds[j]
+				sendOnce(&rs.errOnce, rs.Err, error(tss.NewError(
+					fmt.Errorf("party %s: %w", pid, err),
+					"frost-reshare-round4", 0, nil, pid)))
+				return
+			}
+			shareInt = opened
+		} else {
+			r3msg1, ok := r3m1ByOldIdx[j]
+			if !ok {
+				sendOnce(&rs.errOnce, rs.Err, fmt.Errorf("missing round3-1 message from old party %d", j))
+				return
+			}
+			shareInt = new(big.Int).SetBytes(r3msg1.Share)
 		}
 		r3msg2, ok := r3m2ByOldIdx[j]
 		if !ok {
@@ -476,7 +563,7 @@ func (rs *Resharing) round4New(
 		sharej := &vss.Share{
 			Threshold: rs.params.NewThreshold(),
 			ID:        Pi.KeyInt(),
-			Share:     new(big.Int).SetBytes(r3msg1.Share),
+			Share:     shareInt,
 		}
 		if !sharej.Verify(ec, rs.params.NewThreshold(), vj) {
 			pid := allOldIds[j]
@@ -539,6 +626,10 @@ func (rs *Resharing) round4New(
 	// influencing the new committee's chain code).
 	newKey.ChainCode = DeriveChainCode(rs.groupPubKey)
 
+	if rs.v2 != nil {
+		rs.finishRound4V2(newKey, vjc)
+		return
+	}
 	rs.round5NewKey = newKey
 
 	r4 := &resharingRound4msg{}
@@ -546,7 +637,7 @@ func (rs *Resharing) round4New(
 		if Pj.KeyInt().Cmp(Pi.KeyInt()) == 0 {
 			continue
 		}
-		m := tss.JsonWrap("frost:ed25519:reshare:round4", r4, Pi, Pj)
+		m := tss.JsonWrap(rs.msgType("round4"), r4, Pi, Pj)
 		rs.params.Broker().Receive(m)
 	}
 
@@ -565,10 +656,10 @@ func (rs *Resharing) round4New(
 		sendOnce(&rs.doneOnce, rs.Done, newKey)
 		return
 	}
-	rcv := tss.NewJsonExpect[resharingRound4msg]("frost:ed25519:reshare:round4", otherNewIds, func(_ []*tss.PartyID, _ []*resharingRound4msg) {
+	rcv := tss.NewJsonExpect[resharingRound4msg](rs.msgType("round4"), otherNewIds, func(_ []*tss.PartyID, _ []*resharingRound4msg) {
 		sendOnce(&rs.doneOnce, rs.Done, newKey)
 	})
-	rs.params.Broker().Connect("frost:ed25519:reshare:round4", rcv)
+	rs.params.Broker().Connect(rs.msgType("round4"), rcv)
 }
 
 func (rs *Resharing) round5Old() {
