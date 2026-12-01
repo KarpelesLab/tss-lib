@@ -1,6 +1,7 @@
 package ole
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"math/big"
@@ -36,9 +37,32 @@ type AliceState struct {
 	keys  [][otext.KeyLen]byte
 }
 
+// PadBits is the number of uniformly random choice bits appended to α's bits
+// on every extension.
+//
+// The KOS consistency check makes Alice (the OT-extension receiver) reveal
+// x_h = <χ_h, c> for σ = 80 challenges χ_h derived from public data (sid, U).
+// If c were exactly the 256 bits of α, every envelope would hand anyone who
+// sees it — the peer, or an eavesdropper on the p2p channel — 80 independent
+// GF(2) linear equations in α: a handful of sessions with the same α-holder
+// recovers the weighted key share λ_i·x_i. Standard KOS pads the choice
+// vector: with c = bits(α) || r, r fresh and uniform, x = χ_α·α ⊕ χ_r·r.
+// When the 80 × PadBits sub-matrix χ_r has full row rank, χ_r·r is uniform
+// on GF(2)^80 and x is statistically independent of α. For a uniform χ_r the
+// rank-deficiency probability is below 2^(80 − PadBits), so
+// PadBits = σ + 80 = 160 bounds it by about 2^-80 (and keeps L a multiple
+// of 8).
+const PadBits = otext.Sigma + 80
+
+// ExtBits is the OT-extension length of one ΠMul (the L Bob requires): α's
+// bits plus the random pad. Only the first ScalarBits outputs feed the
+// multiplication; the pad outputs are wiped and dropped on both sides.
+const ExtBits = ScalarBits + PadBits
+
 // AliceStep1 runs Alice's first step. Alice's choice bits are the
-// little-endian bit-decomposition of α reduced mod q. Returns the OT
-// extension message to send to Bob and Alice's per-session state.
+// little-endian bit-decomposition of α reduced mod q, followed by PadBits
+// fresh random bits (see PadBits for why). Returns the OT extension message
+// to send to Bob and Alice's per-session state.
 func AliceStep1(sid []byte, extReceiver *otext.ExtReceiver, alpha *big.Int) (*otext.ExtendMsg1, *AliceState, error) {
 	if extReceiver == nil {
 		return nil, nil, errors.New("ole: AliceStep1 nil ExtReceiver")
@@ -49,15 +73,30 @@ func AliceStep1(sid []byte, extReceiver *otext.ExtReceiver, alpha *big.Int) (*ot
 	q := tss.S256().Params().N
 	a := new(big.Int).Mod(alpha, q)
 
-	choice := bitsLE(a)
+	// Choice bits: α, then the random pad — fresh on every call, so repeated
+	// runs with the same α (retries, the two Mul-then-check runs) never
+	// share pad bits.
+	choice := make([]byte, ExtBits/8)
+	alphaBits := bitsLE(a)
+	copy(choice, alphaBits)
+	clear(alphaBits)
+	defer clear(choice)
+	if _, err := rand.Read(choice[ScalarBits/8:]); err != nil {
+		return nil, nil, fmt.Errorf("ole: AliceStep1 pad: %w", err)
+	}
 
-	extMsg, keys, err := extReceiver.Extend(sid, choice, ScalarBits)
+	extMsg, keys, err := extReceiver.Extend(sid, choice, ExtBits)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ole: AliceStep1 OT extension: %w", err)
 	}
-	if len(keys) != ScalarBits {
-		return nil, nil, fmt.Errorf("ole: AliceStep1 unexpected key count %d (want %d)", len(keys), ScalarBits)
+	if len(keys) != ExtBits {
+		return nil, nil, fmt.Errorf("ole: AliceStep1 unexpected key count %d (want %d)", len(keys), ExtBits)
 	}
+	// Only α's rows feed the multiplication; wipe and drop the pad outputs.
+	for i := ScalarBits; i < len(keys); i++ {
+		keys[i] = [otext.KeyLen]byte{}
+	}
+	keys = keys[:ScalarBits]
 
 	return extMsg, &AliceState{
 		sid:   append([]byte(nil), sid...),
@@ -81,8 +120,11 @@ func BobStep1(sid []byte, extSender *otext.ExtSender, beta *big.Int, aliceMsg *o
 	if aliceMsg == nil {
 		return nil, nil, errors.New("ole: BobStep1 nil aliceMsg")
 	}
-	if aliceMsg.L != ScalarBits {
-		return nil, nil, fmt.Errorf("ole: BobStep1 expected L=%d, got %d", ScalarBits, aliceMsg.L)
+	// Rows ScalarBits.. carry Alice's random pad: they exist only to hide α
+	// in the KOS check and are ignored below. An unpadded (L = 256) envelope
+	// comes from a peer that predates the pad and is refused.
+	if aliceMsg.L != ExtBits {
+		return nil, nil, fmt.Errorf("ole: BobStep1 expected L=%d, got %d", ExtBits, aliceMsg.L)
 	}
 	q := tss.S256().Params().N
 	b := new(big.Int).Mod(beta, q)
@@ -119,6 +161,9 @@ func BobStep1(sid []byte, extSender *otext.ExtSender, beta *big.Int, aliceMsg *o
 		twoToI = new(big.Int).Lsh(twoToI, 1)
 	}
 	uB.Mod(uB, q)
+	for i := range m0 {
+		m0[i], m1[i] = [otext.KeyLen]byte{}, [otext.KeyLen]byte{}
+	}
 
 	return &BobMsg{Corrections: corrections}, uB, nil
 }

@@ -46,7 +46,7 @@ func TestSigningRound1IsBroadcast(t *testing.T) {
 	hub := newTestHub(N)
 	observers := make([]*observingBroker, N)
 	for i := 0; i < N; i++ {
-		observers[i] = &observingBroker{hubBroker: hub.brokers[i], tag: "dkls:sign:r1"}
+		observers[i] = &observingBroker{hubBroker: hub.brokers[i], tag: signTypeR1}
 	}
 
 	subset := tss.SortedPartyIDs{pIDs[0], pIDs[1]}

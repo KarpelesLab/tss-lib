@@ -652,8 +652,14 @@ func (sp *SigningParty) indexInFullCommittee(p *tss.PartyID) int {
 }
 
 func signSession(params *tss.Parameters, key *Key, hash []byte, subset tss.SortedPartyIDs) []byte {
+	return signSessionFor("DKLS23-sign-party-v2-", key, hash, subset)
+}
+
+// signSessionFor derives a signing session id under domain, so the plain
+// and the Mul-then-check signing parties never share one.
+func signSessionFor(domain string, key *Key, hash []byte, subset tss.SortedPartyIDs) []byte {
 	h := sha256.New()
-	h.Write([]byte("DKLS23-sign-party-v1-"))
+	h.Write([]byte(domain))
 	h.Write(key.ECDSAPub.X().Bytes())
 	h.Write(key.ECDSAPub.Y().Bytes())
 	h.Write(hash)
@@ -744,12 +750,12 @@ type signR4 struct {
 }
 
 const (
-	signTypeR1     = "dkls:sign:r1"
-	signTypeR1Echo = "dkls:sign:r1echo" // echo-broadcast phase for K_i equivocation defense
-	signTypeR2     = "dkls:sign:r2"
-	signTypeR3     = "dkls:sign:r3"
-	signTypeR4     = "dkls:sign:r4"
-	signTypeR4Echo = "dkls:sign:r4echo" // echo-broadcast phase for (φ_i, ŝ_i) equivocation defense
+	signTypeR1     = "dkls:sign2:r1"
+	signTypeR1Echo = "dkls:sign2:r1echo" // echo-broadcast phase for K_i equivocation defense
+	signTypeR2     = "dkls:sign2:r2"
+	signTypeR3     = "dkls:sign2:r3"
+	signTypeR4     = "dkls:sign2:r4"
+	signTypeR4Echo = "dkls:sign2:r4echo" // echo-broadcast phase for (φ_i, ŝ_i) equivocation defense
 
 	echoTagSign    = "DKLS23-echo-sign-v1"
 	echoTagSignR4  = "DKLS23-echo-sign-r4-v1"

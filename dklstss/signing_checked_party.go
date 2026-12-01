@@ -155,7 +155,7 @@ func NewCheckedSigning(ctx context.Context, params *tss.Parameters, key *Key, ha
 		key:           key,
 		hash:          append([]byte(nil), hash...),
 		tweak:         tweak,
-		ssid:          signSession(params, key, hash, subset),
+		ssid:          signSessionFor("DKLS23-csign-party-v2-", key, hash, subset),
 		subset:        subset,
 		myPos:         myPos,
 		otherSubset:   otherSubset,
@@ -619,12 +619,12 @@ type checkedSignR3 struct {
 }
 
 const (
-	checkedSignTypeR1     = "dkls:csign:r1"
-	checkedSignTypeR1Echo = "dkls:csign:r1echo"
-	checkedSignTypeR2     = "dkls:csign:r2"
-	checkedSignTypeR3     = "dkls:csign:r3"
-	checkedSignTypeR4     = "dkls:csign:r4"
-	checkedSignTypeR4Echo = "dkls:csign:r4echo"
+	checkedSignTypeR1     = "dkls:csign2:r1"
+	checkedSignTypeR1Echo = "dkls:csign2:r1echo"
+	checkedSignTypeR2     = "dkls:csign2:r2"
+	checkedSignTypeR3     = "dkls:csign2:r3"
+	checkedSignTypeR4     = "dkls:csign2:r4"
+	checkedSignTypeR4Echo = "dkls:csign2:r4echo"
 
 	echoSourceCheckedSign = "dklstss-csign"
 )
