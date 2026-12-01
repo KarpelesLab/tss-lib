@@ -56,13 +56,35 @@ func EncodeCommitmentList(cs Ciphersuite, commitments []NonceCommitment) []byte 
 }
 
 // ComputeBindingFactors derives the per-signer binding factor rho_i for every
-// signer in commitments. Implements RFC 9591 §4.4.
+// signer in commitments, without the group public key:
+//
+//	rho_i = H1(H4(msg) || H5(encoded commitment list) || EncodeScalar(id))
+//
+// RFC 9591 §4.4 also hashes the group public key first; see
+// ComputeBindingFactorsWithGroupKey. This form is what the v1 signing wire
+// uses, and both sides of a session must use the same one.
 func ComputeBindingFactors(cs Ciphersuite, msg []byte, commitments []NonceCommitment) map[string]*big.Int {
+	return bindingFactors(cs, nil, msg, commitments)
+}
+
+// ComputeBindingFactorsWithGroupKey derives the binding factors as RFC 9591
+// §4.4 specifies:
+//
+//	rho_i = H1(groupPublicKey || H4(msg) || H5(encoded commitment list) || EncodeScalar(id))
+//
+// groupPublicKey is the canonical encoding of the key the signature will
+// verify under (the derived child key when signing with an HD tweak).
+func ComputeBindingFactorsWithGroupKey(cs Ciphersuite, groupPublicKey, msg []byte, commitments []NonceCommitment) map[string]*big.Int {
+	return bindingFactors(cs, groupPublicKey, msg, commitments)
+}
+
+func bindingFactors(cs Ciphersuite, prefix, msg []byte, commitments []NonceCommitment) map[string]*big.Int {
 	encodedMsg := cs.H4(msg)
 	encodedCommitments := EncodeCommitmentList(cs, commitments)
 	encodedCommitmentHash := cs.H5(encodedCommitments)
 
-	rhoInputPrefix := make([]byte, 0, len(encodedMsg)+len(encodedCommitmentHash))
+	rhoInputPrefix := make([]byte, 0, len(prefix)+len(encodedMsg)+len(encodedCommitmentHash))
+	rhoInputPrefix = append(rhoInputPrefix, prefix...)
 	rhoInputPrefix = append(rhoInputPrefix, encodedMsg...)
 	rhoInputPrefix = append(rhoInputPrefix, encodedCommitmentHash...)
 

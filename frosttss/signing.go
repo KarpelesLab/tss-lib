@@ -37,6 +37,9 @@ type Signing struct {
 	tweak      *big.Int
 	derivedPub *crypto.ECPoint
 
+	// v2 selects the v2 wire: see NewSigningV2WithTweak.
+	v2 bool
+
 	Done chan *SignatureData
 	Err  chan error
 
@@ -73,7 +76,30 @@ func (key *Key) NewSigning(ctx context.Context, msg []byte, params *tss.Paramete
 // params.Parties()) absorbs tweak into its λ·s mul-add. The choice is
 // deterministic from the sorted party set, so every party derives it
 // the same way without coordination.
+//
+// This speaks the v1 wire ("frost:ed25519:sign:roundN"), whose binding
+// factors leave out the group public key. NewSigningV2WithTweak is the
+// RFC 9591 form; every signer of a session must use the same version.
 func (key *Key) NewSigningWithTweak(ctx context.Context, msg []byte, params *tss.Parameters, tweak *big.Int) (*Signing, error) {
+	return key.newSigning(ctx, msg, params, tweak, false)
+}
+
+// NewSigningV2 is NewSigning on the v2 wire.
+func (key *Key) NewSigningV2(ctx context.Context, msg []byte, params *tss.Parameters) (*Signing, error) {
+	return key.newSigning(ctx, msg, params, nil, true)
+}
+
+// NewSigningV2WithTweak is NewSigningWithTweak on the v2 wire
+// ("frost:ed25519:sign:v2:roundN"), which is what tsslib-rs speaks from
+// 0.2.17: the binding factors also hash the public key the signature
+// verifies under, as RFC 9591 §4.4 specifies. The messages are otherwise the
+// same; the types differ so that a v1 and a v2 signer never mix their
+// shares into one signature.
+func (key *Key) NewSigningV2WithTweak(ctx context.Context, msg []byte, params *tss.Parameters, tweak *big.Int) (*Signing, error) {
+	return key.newSigning(ctx, msg, params, tweak, true)
+}
+
+func (key *Key) newSigning(ctx context.Context, msg []byte, params *tss.Parameters, tweak *big.Int, v2 bool) (*Signing, error) {
 	if !tss.SameCurve(params.EC(), frost.EdwardsCurve()) {
 		return nil, fmt.Errorf("frosttss: FROST(Ed25519) requires the Ed25519 curve")
 	}
@@ -90,6 +116,7 @@ func (key *Key) NewSigningWithTweak(ctx context.Context, msg []byte, params *tss
 		params: params,
 		key:    subset,
 		msg:    msg,
+		v2:     v2,
 		Done:   make(chan *SignatureData, 1),
 		Err:    make(chan error, 1),
 	}
@@ -214,11 +241,11 @@ func (s *Signing) round1() error {
 		Hiding:  s.Di.Bytes(),
 		Binding: s.Ei.Bytes(),
 	}
-	m := tss.JsonWrap("frost:ed25519:sign:round1", r1, Pi, nil)
+	m := tss.JsonWrap(s.msgType("round1"), r1, Pi, nil)
 	s.params.Broker().Receive(m)
 
-	rcv := tss.NewJsonExpect[signRound1msg]("frost:ed25519:sign:round1", otherIds, s.round2)
-	s.params.Broker().Connect("frost:ed25519:sign:round1", rcv)
+	rcv := tss.NewJsonExpect[signRound1msg](s.msgType("round1"), otherIds, s.round2)
+	s.params.Broker().Connect(s.msgType("round1"), rcv)
 	return nil
 }
 
@@ -258,19 +285,25 @@ func (s *Signing) round2(otherIds []*tss.PartyID, r1msgs []*signRound1msg) {
 		})
 	}
 
-	bindingFactors := frost.ComputeBindingFactors(cs, s.msg, commitments)
+	// Challenge is over the public key the verifier will use: derived
+	// child pubkey when HD-signing, parent group pubkey otherwise.
+	// Every signing party performs this branch identically because tweak
+	// is supplied identically at NewSigningWithTweak. On the v2 wire the
+	// same key also feeds the binding factors.
+	challengePub := s.key.GroupPublicKey
+	if s.tweak != nil {
+		challengePub = s.derivedPub
+	}
+	var bindingFactors map[string]*big.Int
+	if s.v2 {
+		bindingFactors = frost.ComputeBindingFactorsWithGroupKey(cs, frost.EncodeElement(challengePub), s.msg, commitments)
+	} else {
+		bindingFactors = frost.ComputeBindingFactors(cs, s.msg, commitments)
+	}
 	R, err := frost.ComputeGroupCommitment(commitments, bindingFactors)
 	if err != nil {
 		sendOnce(&s.errOnce, s.Err, fmt.Errorf("ComputeGroupCommitment: %w", err))
 		return
-	}
-	// Challenge is over the public key the verifier will use: derived
-	// child pubkey when HD-signing, parent group pubkey otherwise.
-	// Every signing party performs this branch identically because tweak
-	// is supplied identically at NewSigningWithTweak.
-	challengePub := s.key.GroupPublicKey
-	if s.tweak != nil {
-		challengePub = s.derivedPub
 	}
 	groupPubEl := group.AdaptECPoint(challengePub)
 	c := frost.ComputeGroupChallenge(cs, R, groupPubEl, s.msg)
@@ -314,13 +347,13 @@ func (s *Signing) round2(otherIds []*tss.PartyID, r1msgs []*signRound1msg) {
 
 	// Broadcast z_i via a single To==nil message (identical per recipient).
 	r2 := &signRound2msg{Z: g.EncodeScalar(zi)}
-	m := tss.JsonWrap("frost:ed25519:sign:round2", r2, Pi, nil)
+	m := tss.JsonWrap(s.msgType("round2"), r2, Pi, nil)
 	s.params.Broker().Receive(m)
 
-	rcv := tss.NewJsonExpect[signRound2msg]("frost:ed25519:sign:round2", otherIds, func(ids []*tss.PartyID, msgs []*signRound2msg) {
+	rcv := tss.NewJsonExpect[signRound2msg](s.msgType("round2"), otherIds, func(ids []*tss.PartyID, msgs []*signRound2msg) {
 		s.finalize(commitments, bindingFactors, R, c, zi, ids, msgs)
 	})
-	s.params.Broker().Connect("frost:ed25519:sign:round2", rcv)
+	s.params.Broker().Connect(s.msgType("round2"), rcv)
 }
 
 // finalize verifies each peer's partial signature, sums the partials, and
@@ -500,4 +533,13 @@ func leBytesToBigInt(le []byte) *big.Int {
 		be[len(le)-1-i] = v
 	}
 	return new(big.Int).SetBytes(be)
+}
+
+// msgType returns the wire type of a round message for this session's
+// protocol version.
+func (s *Signing) msgType(round string) string {
+	if s.v2 {
+		return "frost:ed25519:sign:v2:" + round
+	}
+	return "frost:ed25519:sign:" + round
 }

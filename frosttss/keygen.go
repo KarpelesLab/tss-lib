@@ -42,6 +42,12 @@ type Keygen struct {
 	// so round 2 can include it in the associated-data binding.
 	mySessionNonce []byte
 
+	// v2 wire (NewKeygenV2): the round-2 envelopes bind a digest of the
+	// whole round-1 broadcast. See keygen_v2.go.
+	v2         bool
+	myR1       *keygenRound1msg
+	transcript []byte
+
 	Done chan *Key
 	Err  chan error
 
@@ -77,13 +83,21 @@ func keygenRound2AD(senderSessionNonce, senderPub, recipientPub []byte) []byte {
 // The DKG produces an Ed25519 key whose public component is the value returned
 // in Key.GroupPublicKey. Any standard Ed25519 verifier can verify signatures
 // produced by frosttss.Signing under that public key.
+//
+// This speaks the v1 wire ("frost:ed25519:keygen:roundN"). Every party of a
+// session must use the same version; NewKeygenV2 is the hardened one.
 func NewKeygen(ctx context.Context, params *tss.Parameters) (*Keygen, error) {
+	return newKeygen(ctx, params, false)
+}
+
+func newKeygen(ctx context.Context, params *tss.Parameters, v2 bool) (*Keygen, error) {
 	if !tss.SameCurve(params.EC(), frost.EdwardsCurve()) {
 		return nil, fmt.Errorf("frosttss: FROST(Ed25519) requires the Ed25519 curve")
 	}
 	kg := &Keygen{
 		ctx:    ctx,
 		params: params,
+		v2:     v2,
 		data:   NewKey(params.PartyCount()),
 		Done:   make(chan *Key, 1),
 		Err:    make(chan error, 1),
@@ -183,12 +197,13 @@ func (kg *Keygen) round1() error {
 		SchnorrProofAlphaY: pok.Alpha.Y().Bytes(),
 		SchnorrProofT:      pok.T.Bytes(),
 	}
-	m := tss.JsonWrap("frost:ed25519:keygen:round1", r1msg, Pi, nil)
+	kg.myR1 = r1msg
+	m := tss.JsonWrap(kg.msgType("round1"), r1msg, Pi, nil)
 	kg.params.Broker().Receive(m)
 
 	// Register receiver for round 1 messages from all other parties.
-	rcv := tss.NewJsonExpect[keygenRound1msg]("frost:ed25519:keygen:round1", otherIds, kg.round2)
-	kg.params.Broker().Connect("frost:ed25519:keygen:round1", rcv)
+	rcv := tss.NewJsonExpect[keygenRound1msg](kg.msgType("round1"), otherIds, kg.round2)
+	kg.params.Broker().Connect(kg.msgType("round1"), rcv)
 
 	return nil
 }
@@ -325,6 +340,9 @@ func (kg *Keygen) round2(otherIds []*tss.PartyID, r1msgs []*keygenRound1msg) {
 	// f_i(x_j) — stored in kg.shares with ID == x_j. Encrypted under
 	// the (kg.ephPriv, peer's EphPub) X25519+ChaCha20-Poly1305 envelope
 	// so a passive eavesdropper on the broker cannot recover the share.
+	if kg.v2 {
+		kg.transcript = kg.round1Transcript(otherIds, r1msgs)
+	}
 	mySessionNonce, err := kg.findMySessionNonce()
 	if err != nil {
 		sendOnce(&kg.errOnce, kg.Err, fmt.Errorf("internal: %w", err))
@@ -347,7 +365,7 @@ func (kg *Keygen) round2(otherIds []*tss.PartyID, r1msgs []*keygenRound1msg) {
 			sendOnce(&kg.errOnce, kg.Err, fmt.Errorf("internal: missing peer EphPub for %s", Pj))
 			return
 		}
-		ad := keygenRound2AD(mySessionNonce, kg.ephPub, recipientPub)
+		ad := kg.round2AD(mySessionNonce, kg.ephPub, recipientPub)
 		plaintext := shareForPj.Bytes()
 		ct, err := frostenc.SealShare(kg.params.Rand(), kg.ephPriv, recipientPub, ad, plaintext)
 		// Best-effort zeroize the plaintext copy on this goroutine
@@ -361,15 +379,15 @@ func (kg *Keygen) round2(otherIds []*tss.PartyID, r1msgs []*keygenRound1msg) {
 			return
 		}
 		r2 := &keygenRound2msg{Ciphertext: ct}
-		m := tss.JsonWrap("frost:ed25519:keygen:round2", r2, Pi, Pj)
+		m := tss.JsonWrap(kg.msgType("round2"), r2, Pi, Pj)
 		kg.params.Broker().Receive(m)
 	}
 
 	// Register receiver for round 2 P2P shares from all others.
-	rcv := tss.NewJsonExpect[keygenRound2msg]("frost:ed25519:keygen:round2", otherIds, func(ids []*tss.PartyID, msgs []*keygenRound2msg) {
+	rcv := tss.NewJsonExpect[keygenRound2msg](kg.msgType("round2"), otherIds, func(ids []*tss.PartyID, msgs []*keygenRound2msg) {
 		kg.finalize(otherIds, peerVs, ids, msgs)
 	})
-	kg.params.Broker().Connect("frost:ed25519:keygen:round2", rcv)
+	kg.params.Broker().Connect(kg.msgType("round2"), rcv)
 }
 
 // findMySessionNonce returns the local party's own SessionNonce that was
@@ -432,7 +450,7 @@ func (kg *Keygen) finalize(
 			return
 		}
 		senderPub := kg.peerEphPubs[pid.KeyInt().String()]
-		ad := keygenRound2AD(senderSessionNonce, senderPub, kg.ephPub)
+		ad := kg.round2AD(senderSessionNonce, senderPub, kg.ephPub)
 		shareBytes, err := frostenc.OpenShare(kg.ephPriv, senderPub, ad, r2msgs[n].Ciphertext)
 		if err != nil {
 			sendOnce(&kg.errOnce, kg.Err, error(tss.NewError(
