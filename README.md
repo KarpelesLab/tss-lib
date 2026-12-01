@@ -140,7 +140,7 @@ rs, err := frosttss.NewResharingV2(ctx, resharingParams, oldKey)
 newKey := <-rs.Done
 ```
 
-Resharing has two wire revisions, and every party of a session must use the same one. `NewResharingV2` seals each sub-share to its recipient and has the new members cross-check their view of the dealers' commitments; it is what [tsslib-rs](https://github.com/KarpelesLab/tsslib-rs) speaks from 0.2.17. `NewResharing` is the original wire, kept for peers that predate it. `cmd/reshare-peer` plays one party over stdin/stdout, for testing another implementation against this one.
+Keygen, signing and resharing each have two wire revisions, and every party of a session must use the same one. The `V2` constructors (`NewKeygenV2`, `NewSigningV2`, `NewResharingV2`) are what [tsslib-rs](https://github.com/KarpelesLab/tsslib-rs) speaks from 0.2.17: keygen binds the round-1 transcript into the share envelopes, signing hashes the group key into the binding factors as RFC 9591 §4.4 specifies, and resharing seals each sub-share and has the new members cross-check their view of the dealers' commitments. The unsuffixed constructors are the original wire, kept for peers that predate it. `cmd/tss-peer` plays one party over stdin/stdout, for testing another implementation against this one.
 
 ### FROST (Ristretto255)
 

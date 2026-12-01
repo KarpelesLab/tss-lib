@@ -1,25 +1,36 @@
-// Command reshare-peer plays one old-committee party of a resharing over
+// Command tss-peer plays one party of a keygen, a signing or a resharing over
 // stdin/stdout, so another implementation of the protocols (tsslib-rs) can be
-// tested against this one.
+// tested against this one. It builds its party the way a WalletSign drone
+// does.
 //
-// The first line on stdin describes the session, in the shape a WalletSign
-// drone receives it, plus the party's share:
+// The first line on stdin describes the session, plus the party's share when
+// the operation needs one:
 //
-//	{"old_peers": [...], "new_peers": [...], "name": {...},
-//	 "old_partycount": 2, "new_partycount": 3,
-//	 "old_threshold": 1, "new_threshold": 1,
-//	 "protocol": "frost" | "dkls23", "wire": 1 | 2 (FROST; absent: both),
-//	 "share": "<the party's key, as JSON>"}
+//	{"op": "reshare" (default) | "keygen" | "sign",
+//	 "protocol": "frost" | "dkls23",
+//	 "wire": 1 | 2 (FROST only; absent: both run side by side),
+//	 "name": {...this party...},
+//
+//	 reshare: "old_peers": [...], "new_peers": [...],
+//	          "old_partycount": 2, "new_partycount": 3,
+//	          "old_threshold": 1, "new_threshold": 1, "share": "<key JSON>"
+//	 keygen:  "peers": [...], "threshold": 1
+//	 sign:    "peers": [...], "threshold": 1, "digest": "<hex>",
+//	          "share": "<key JSON>"}
 //
 // Every following line is a tss.JsonMessage for this party. Every line on
 // stdout is a tss.JsonMessage this party sends, until a final
-// {"type":"reshare-peer:done"} or {"type":"reshare-peer:error","data":"…"}.
+// {"type":"tss-peer:done","data":{...}} or {"type":"tss-peer:error","data":"…"}.
+// The done data is {"pubkey": hex} after a keygen and {"signature": hex}
+// after a signing.
 package main
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/elliptic"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -28,6 +39,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KarpelesLab/tss-lib/v2/crypto/frost"
 	"github.com/KarpelesLab/tss-lib/v2/dklstss"
 	"github.com/KarpelesLab/tss-lib/v2/frosttss"
 	"github.com/KarpelesLab/tss-lib/v2/tss"
@@ -41,6 +53,10 @@ type initMsg struct {
 	NewPartycount int                `json:"new_partycount"`
 	OldThreshold  int                `json:"old_threshold"`
 	NewThreshold  int                `json:"new_threshold"`
+	Op            string             `json:"op"`
+	Peers         tss.SortedPartyIDs `json:"peers"`
+	Threshold     int                `json:"threshold"`
+	Digest        string             `json:"digest"`
 	Protocol      string             `json:"protocol"`
 	Wire          int                `json:"wire"`
 	Share         string             `json:"share"`
@@ -82,10 +98,17 @@ func (b *broker) Receive(msg *tss.JsonMessage) error {
 		b.pending[msg.Type] = append(b.pending[msg.Type], msg)
 	}
 	b.mu.Unlock()
+	if os.Getenv("TSS_PEER_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "peer dispatch %s handler=%v\n", msg.Type, ok)
+	}
 	if !ok {
 		return nil
 	}
-	return h.Receive(msg)
+	err := h.Receive(msg)
+	if os.Getenv("TSS_PEER_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "peer dispatched %s err=%v\n", msg.Type, err)
+	}
+	return err
 }
 
 func (b *broker) say(typ string, data any) {
@@ -102,7 +125,7 @@ func main() {
 		pending:  make(map[string][]*tss.JsonMessage),
 	}
 	fail := func(err error) {
-		b.say("reshare-peer:error", err.Error())
+		b.say("tss-peer:error", err.Error())
 		os.Exit(1)
 	}
 
@@ -119,23 +142,20 @@ func main() {
 	}
 	b.self = p.Name.KeyInt()
 
-	done := make(chan error, 4)
+	done := make(chan result, 4)
 	ctx := context.Background()
-	switch p.Protocol {
-	case "frost":
-		var key *frosttss.Key
-		if err := json.Unmarshal([]byte(p.Share), &key); err != nil {
-			fail(fmt.Errorf("parse frost share: %w", err))
-		}
+	// A FROST party per wire revision: a drone facing a client that did not
+	// say which one it speaks runs both, and the one the client answers
+	// completes.
+	wires := []int{p.Wire}
+	if p.Wire == 0 {
+		wires = []int{1, 2}
+	}
+	switch p.Op + "/" + p.Protocol {
+	case "/frost", "reshare/frost":
+		key := loadFrost(p.Share, fail)
 		params := tss.NewReSharingParameters(tss.Edwards(), tss.NewPeerContext(p.OldPeers), tss.NewPeerContext(p.NewPeers), p.Name, p.OldPartycount, p.OldThreshold, p.NewPartycount, p.NewThreshold)
 		params.SetBroker(b)
-		// Wire 0 is a drone facing a client that did not say which revision
-		// it speaks: both run side by side, and the one the client answers
-		// completes.
-		wires := []int{p.Wire}
-		if p.Wire == 0 {
-			wires = []int{1, 2}
-		}
 		for _, w := range wires {
 			start := frosttss.NewResharing
 			if w >= 2 {
@@ -150,17 +170,14 @@ func main() {
 			go func() {
 				select {
 				case <-rs.Done:
-					done <- nil
+					done <- result{}
 				case err := <-rs.Err:
-					done <- err
+					done <- result{err: err}
 				}
 			}()
 		}
-	case "dkls23":
-		key, err := dklstss.Load(strings.NewReader(p.Share))
-		if err != nil {
-			fail(fmt.Errorf("parse dkls23 share: %w", err))
-		}
+	case "/dkls23", "reshare/dkls23":
+		key := loadDkls(p.Share, fail)
 		// As a drone does: the peer context is the union of both committees.
 		union := tss.SortPartyIDs(append(append(tss.UnSortedPartyIDs{}, p.OldPeers...), p.NewPeers...))
 		params := tss.NewParameters(tss.S256(), tss.NewPeerContext(union), p.Name, len(union), p.NewThreshold)
@@ -172,13 +189,93 @@ func main() {
 		go func() {
 			select {
 			case <-rs.Done:
-				done <- nil
+				done <- result{}
 			case err := <-rs.Err:
-				done <- err
+				done <- result{err: err}
+			}
+		}()
+	case "keygen/frost":
+		params := tss.NewParameters(tss.Edwards(), tss.NewPeerContext(p.Peers), p.Name, len(p.Peers), p.Threshold)
+		params.SetBroker(b)
+		for _, w := range wires {
+			start := frosttss.NewKeygen
+			if w >= 2 {
+				start = frosttss.NewKeygenV2
+			}
+			kg, err := start(ctx, params)
+			if err != nil {
+				fail(fmt.Errorf("start frost keygen (wire %d): %w", w, err))
+			}
+			go func() {
+				select {
+				case k := <-kg.Done:
+					done <- result{data: map[string]any{"pubkey": hex.EncodeToString(frost.EncodeElement(k.GroupPublicKey))}}
+				case err := <-kg.Err:
+					done <- result{err: err}
+				}
+			}()
+		}
+	case "keygen/dkls23":
+		params := tss.NewParameters(tss.S256(), tss.NewPeerContext(p.Peers), p.Name, len(p.Peers), p.Threshold)
+		params.SetBroker(b)
+		kg, err := dklstss.NewKeygen(ctx, params)
+		if err != nil {
+			fail(fmt.Errorf("start dkls23 keygen: %w", err))
+		}
+		go func() {
+			select {
+			case k := <-kg.Done:
+				done <- result{data: map[string]any{"pubkey": hex.EncodeToString(elliptic.MarshalCompressed(tss.S256(), k.ECDSAPub.X(), k.ECDSAPub.Y()))}}
+			case err := <-kg.Err:
+				done <- result{err: err}
+			}
+		}()
+	case "sign/frost":
+		key := loadFrost(p.Share, fail)
+		digest := decodeHex(p.Digest, fail)
+		params := tss.NewParameters(tss.Edwards(), tss.NewPeerContext(p.Peers), p.Name, len(p.Peers), p.Threshold)
+		params.SetBroker(b)
+		for _, w := range wires {
+			start := key.NewSigning
+			if w >= 2 {
+				start = key.NewSigningV2
+			}
+			sg, err := start(ctx, digest, params)
+			if err != nil {
+				fail(fmt.Errorf("start frost signing (wire %d): %w", w, err))
+			}
+			go func() {
+				select {
+				case sig := <-sg.Done:
+					done <- result{data: map[string]any{"signature": hex.EncodeToString(sig.Signature)}}
+				case err := <-sg.Err:
+					done <- result{err: err}
+				}
+			}()
+		}
+	case "sign/dkls23":
+		key := loadDkls(p.Share, fail)
+		digest := decodeHex(p.Digest, fail)
+		params := tss.NewParameters(tss.S256(), tss.NewPeerContext(p.Peers), p.Name, len(p.Peers), p.Threshold)
+		params.SetBroker(b)
+		subset := tss.SortPartyIDs(tss.UnSortedPartyIDs(params.Parties().IDs()))
+		sp, err := dklstss.NewSigning(ctx, params, key, digest, subset, nil)
+		if err != nil {
+			fail(fmt.Errorf("start dkls23 signing: %w", err))
+		}
+		go func() {
+			select {
+			case sig := <-sp.Done:
+				out := make([]byte, 64)
+				sig.R.FillBytes(out[:32])
+				sig.S.FillBytes(out[32:])
+				done <- result{data: map[string]any{"signature": hex.EncodeToString(out)}}
+			case err := <-sp.Err:
+				done <- result{err: err}
 			}
 		}()
 	default:
-		fail(fmt.Errorf("unsupported protocol %q", p.Protocol))
+		fail(fmt.Errorf("unsupported op/protocol %q/%q", p.Op, p.Protocol))
 	}
 
 	// Inbound messages, until the session ends one way or the other.
@@ -188,15 +285,18 @@ func main() {
 			if len(bytes.TrimSpace(line)) > 0 {
 				var m tss.JsonMessage
 				if jerr := json.Unmarshal(line, &m); jerr != nil {
-					done <- fmt.Errorf("parse message: %w", jerr)
+					done <- result{err: fmt.Errorf("parse message: %w", jerr)}
 					return
 				}
 				if m.From == nil {
-					done <- fmt.Errorf("message without a sender")
+					done <- result{err: fmt.Errorf("message without a sender")}
 					return
 				}
+				if os.Getenv("TSS_PEER_DEBUG") != "" {
+					fmt.Fprintf(os.Stderr, "peer <- %s from=%s\n", m.Type, m.From.Id)
+				}
 				if rerr := b.Receive(&m); rerr != nil {
-					done <- fmt.Errorf("%s: %w", m.Type, rerr)
+					done <- result{err: fmt.Errorf("%s: %w", m.Type, rerr)}
 					return
 				}
 			}
@@ -207,12 +307,42 @@ func main() {
 	}()
 
 	select {
-	case err := <-done:
-		if err != nil {
-			fail(err)
+	case r := <-done:
+		if r.err != nil {
+			fail(r.err)
 		}
-		b.say("reshare-peer:done", nil)
+		b.say("tss-peer:done", r.data)
 	case <-time.After(2 * time.Minute):
 		fail(fmt.Errorf("timed out"))
 	}
+}
+
+// result is how a session ended.
+type result struct {
+	data map[string]any
+	err  error
+}
+
+func loadFrost(share string, fail func(error)) *frosttss.Key {
+	var key *frosttss.Key
+	if err := json.Unmarshal([]byte(share), &key); err != nil || key == nil {
+		fail(fmt.Errorf("parse frost share: %v", err))
+	}
+	return key
+}
+
+func loadDkls(share string, fail func(error)) *dklstss.Key {
+	key, err := dklstss.Load(strings.NewReader(share))
+	if err != nil {
+		fail(fmt.Errorf("parse dkls23 share: %w", err))
+	}
+	return key
+}
+
+func decodeHex(s string, fail func(error)) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) == 0 {
+		fail(fmt.Errorf("bad hex digest %q", s))
+	}
+	return b
 }
