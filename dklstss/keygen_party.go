@@ -146,7 +146,18 @@ func (kg *KeygenParty) round1() error {
 	// this contract (or implement a reliable-broadcast / echo layer
 	// on top, which the test broker emulates by reference-sharing the
 	// same *JsonMessage to every recipient).
-	bcast := &keygenR1Bcast{VSSCommitments: encCommit}
+	// Proof of knowledge of the constant term u_i behind vs[0]; see
+	// constantTermPoKSession for what it rules out.
+	pok, err := schnorr.NewZKProof(constantTermPoKSession(keygenV0PoKTag, kg.ssid, Pi.KeyInt(), encCommit), u_i, vs[0], kg.params.Rand())
+	if err != nil {
+		return fmt.Errorf("constant-term PoK: %w", err)
+	}
+	bcast := &keygenR1Bcast{
+		VSSCommitments: encCommit,
+		V0PoKAlphaX:    pok.Alpha.X().Bytes(),
+		V0PoKAlphaY:    pok.Alpha.Y().Bytes(),
+		V0PoKT:         pok.T.Bytes(),
+	}
 	bm := tss.JsonWrap(keygenTypeR1Bcast, bcast, Pi, nil)
 	if err := kg.params.Broker().Receive(bm); err != nil {
 		return fmt.Errorf("broker.Receive r1-bcast: %w", err)
@@ -293,6 +304,10 @@ func (kg *KeygenParty) round2(otherIds []*tss.PartyID) {
 		vsj, err := unflattenPointXY(ec, bc.VSSCommitments)
 		if err != nil {
 			sendOnce(&kg.errOnce, kg.Err, fmt.Errorf("party %s VSS commitments decode: %w", pid, err))
+			return
+		}
+		if !verifyConstantTermPoK(ec, keygenV0PoKTag, kg.ssid, pid.KeyInt(), vsj, bc.VSSCommitments, bc.V0PoKAlphaX, bc.V0PoKAlphaY, bc.V0PoKT) {
+			sendOnce(&kg.errOnce, kg.Err, fmt.Errorf("party %s proof of knowledge of its constant term failed", pid))
 			return
 		}
 
@@ -489,6 +504,12 @@ func (kg *KeygenParty) finalize(otherIds []*tss.PartyID, msgs []*keygenR2) {
 // every peer, equivocation is closed off at the wire level.
 type keygenR1Bcast struct {
 	VSSCommitments [][]byte `json:"vss_commitments"`
+	// The dealer's Schnorr proof of knowledge of its constant term
+	// (VSSCommitments[0] = u_i·G): α's affine coordinates and the response
+	// t, as minimal big-endian integers.
+	V0PoKAlphaX []byte `json:"v0_pok_alpha_x"`
+	V0PoKAlphaY []byte `json:"v0_pok_alpha_y"`
+	V0PoKT      []byte `json:"v0_pok_t"`
 }
 
 // keygenR1Unicast is the round-1 UNICAST half: the per-recipient Shamir
@@ -506,6 +527,9 @@ type keygenR1Unicast struct {
 type keygenR2 struct {
 	OTReceiverR [][]byte `json:"ot_receiver_r"`
 }
+
+// keygenV0PoKTag domain-separates the keygen constant-term proof.
+const keygenV0PoKTag = "DKLS23-keygen-v0-pok-v1"
 
 const (
 	keygenTypeR1Bcast   = "dkls:keygen:r1bc"
